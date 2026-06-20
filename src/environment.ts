@@ -86,6 +86,10 @@ interface RunContext {
 			metadata: TestMetadata;
 		}
 	>;
+	/** scopeId → extra accumulated from beforeAll/afterAll in that scope */
+	scopeExtras: Map<string, Record<string, unknown>>;
+	/** testId → ordered list of scope IDs (outer → inner) at test_start time */
+	testScopeMap: Map<string, string[]>;
 }
 
 /**
@@ -126,6 +130,8 @@ export function createCtrfJestEnvironment<T extends typeof JestEnvironment>(
 			executables: [],
 			scopes: [],
 			tests: new Map(),
+			scopeExtras: new Map(),
+			testScopeMap: new Map(),
 		};
 		private runStart: number = 0;
 
@@ -165,13 +171,24 @@ export function createCtrfJestEnvironment<T extends typeof JestEnvironment>(
 		 * Handle runtime messages from test code
 		 */
 		handleRuntimeMessage(message: CtrfRuntimeMessage): void {
-			const currentTestId = this.getCurrentTestId();
-			if (!currentTestId) {
+			const currentId = this.getCurrentTestId();
+			if (!currentId) {
 				// Outside test context - silently ignore
 				return;
 			}
 
-			const testData = this.runContext.tests.get(currentTestId);
+			// Scope-level call (from beforeAll/afterAll): accumulate in scopeExtras
+			if (currentId.startsWith("__scope__:") && message.type === "extra") {
+				const scopeId = currentId.slice("__scope__:".length);
+				const existing = this.runContext.scopeExtras.get(scopeId) ?? {};
+				this.runContext.scopeExtras.set(
+					scopeId,
+					this.deepMerge(existing, message.data as Record<string, unknown>),
+				);
+				return;
+			}
+
+			const testData = this.runContext.tests.get(currentId);
 			if (!testData) {
 				return;
 			}
@@ -257,6 +274,9 @@ export function createCtrfJestEnvironment<T extends typeof JestEnvironment>(
 				case "hook_failure":
 					this.handleHookEnd(event.hook);
 					break;
+				case "test_start":
+					this.handleTestEarlyStart(event.test);
+					break;
 				case "test_fn_start":
 					this.handleTestStart(event.test);
 					break;
@@ -278,7 +298,21 @@ export function createCtrfJestEnvironment<T extends typeof JestEnvironment>(
 			}
 		};
 
+		private handleTestEarlyStart(test: Circus.TestEntry): void {
+			const testId = getTestId(getTestPath(test));
+			if (!this.runContext.testScopeMap.has(testId)) {
+				this.runContext.testScopeMap.set(testId, [...this.runContext.scopes]);
+			}
+		}
+
 		private handleHookStart(hook: Circus.Hook, state: Circus.State): void {
+			// beforeAll/afterAll: push a scope marker so ctrf.extra() is captured
+			if (hook.type === "beforeAll" || hook.type === "afterAll") {
+				const scopeId = this.runContext.scopes.at(-1);
+				if (scopeId) this.runContext.executables.push(`__scope__:${scopeId}`);
+				return;
+			}
+
 			if (hook.type !== "beforeEach" && hook.type !== "afterEach") return;
 
 			const currentTest = state.currentlyRunningTest;
@@ -304,6 +338,12 @@ export function createCtrfJestEnvironment<T extends typeof JestEnvironment>(
 		}
 
 		private handleHookEnd(hook: Circus.Hook): void {
+			// Pop the scope marker pushed for beforeAll/afterAll
+			if (hook.type === "beforeAll" || hook.type === "afterAll") {
+				if (this.runContext.executables.at(-1)?.startsWith("__scope__:"))
+					this.runContext.executables.pop();
+				return;
+			}
 			if (hook.type !== "beforeEach" && hook.type !== "afterEach") return;
 			this.runContext.executables.pop();
 		}
@@ -418,6 +458,22 @@ export function createCtrfJestEnvironment<T extends typeof JestEnvironment>(
 		}
 
 		private handleRunFinish(): void {
+			// Merge scope extras (from beforeAll) into each test's metadata
+			for (const [testId, testData] of this.runContext.tests) {
+				const ancestors = this.runContext.testScopeMap.get(testId) ?? [];
+				if (ancestors.length > 0) {
+					let scopeMerged: Record<string, unknown> = {};
+					for (const scopeId of ancestors) {
+						scopeMerged = this.deepMerge(
+							scopeMerged,
+							this.runContext.scopeExtras.get(scopeId) ?? {},
+						);
+					}
+					// Test-level extra wins over scope-level
+					testData.metadata.extra = this.deepMerge(scopeMerged, testData.metadata.extra);
+				}
+			}
+
 			// Store metadata for each test so the reporter can consume it
 			// The key is the test's fullName which matches what Jest Reporter receives
 			for (const [_id, testData] of this.runContext.tests) {
