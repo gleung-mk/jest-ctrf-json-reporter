@@ -1,6 +1,6 @@
 {
-	"name": "jest-ctrf-json-reporter",
-	"version": "0.0.12-next.0",
+	"name": "@harmonicinc-video/jest-ctrf-json-reporter",
+	"version": "0.0.12-hook-fix.1",
 	"description": "A Jest test reporter to create test results reports",
 	"type": "module",
 	"main": "./dist/index.cjs",
@@ -47,7 +47,7 @@
 	},
 	"publishConfig": {
 		"access": "public",
-		"provenance": true
+		"provenance": false
 	},
 	"homepage": "https://ctrf.io",
 	"files": [
